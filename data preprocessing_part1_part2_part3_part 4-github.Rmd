@@ -1,5 +1,5 @@
 ---
-title: "Part 1, part 2, part 3, part 4"
+title: "Part 1, part 2, part 3, part 4-github"
 output: html_document
 date: "2026-11-19"
 ---
@@ -121,7 +121,7 @@ rownames(npx_mat) <- proteins_npx_nieuw$sample_kit_id
 #bereken de mediaan per sample (rij) en visualiseer de verdeling, neem mediaan 
 #kies voor mediaan omdat minder last heeft van outliers
 sample_medianen <- apply(npx_mat, 1, median, na.rm = TRUE)
-hist(sample_medianen, main = "Verdeling van sample-medianen", xlab = "Mediaan NPX", col = "steelblue")
+hist(sample_medianen, main = "Verdeling van sample-medianen", xlab = "Mediaan NPX", col = "navy")
 
 # Outliers: samples waarvan de mediaan > 3 SD van het groepsgemiddelde
 sample_medianen[abs(sample_medianen - mean(sample_medianen)) > 3 * sd(sample_medianen)]
@@ -331,19 +331,19 @@ AI: Het model voldoet grotendeels aan de LINE-assumpties en vertoont geen multic
 
 
 ```{r}
-# 1. Inspecteer observatie 42
+#Inspecteer observatie 42
 data_part2[42, ]
 
-# 2. Sensitiviteitsanalyse A: Model zonder observatie 42
+#Sensitiviteitsanalyse: Model zonder observatie 42
 model_zonder_42 <- lm(formule, data = data_part2[-42, ])
 summary(model_zonder_42)
 
-# Check of de assumptieplots nu wel netjes zijn zonder uitbijter 42
+# Check of de assumptieplots zonder outlier 42
 par(mfrow = c(2, 2))
 plot(model_zonder_42)
 par(mfrow = c(1, 1))
 
-# 3. Sensitiviteitsanalyse B: Model zonder de afwijkende batch 20212223 (en zonder obs 42)
+#Sensitiviteitsanalyse: Model zonder de afwijkende batch 20212223 (en zonder obs 42)
 data_clean <- data_part2[-42, ] %>%
   filter(olink_batch_id != "20212223")
 
@@ -360,7 +360,7 @@ AI: In een sensitiviteitsanalyse (=extra controleberekening waarbij je kijkt of 
 
 ###Define one contrast of interest and the model used per feature
 ```{r}
-# Selecteer onafhankelijke baseline samples zonder de 3 technische outliers uit Part 1
+# Selecteer baseline samples zonder de 3 technische outliers uit Part 1
 outliers <- names(sample_medianen[abs(sample_medianen - mean(sample_medianen)) > 3 * sd(sample_medianen)])
 
 data_part3 <- Join_sample_npx %>%
@@ -368,7 +368,7 @@ data_part3 <- Join_sample_npx %>%
   filter(sample.visitName == "Flu Year 1 Day 0") %>%
   distinct(subject.subjectGuid, .keep_all = TRUE)
 
-# Zet Young Adult als referentiegroep (positieve = hoger in Older Adults)
+# Zet Young Adult als referentiegroep
 data_part3$subject.ageGroup <- factor(data_part3$subject.ageGroup, levels = c("Young Adult", "Older Adult"))
 ```
 
@@ -394,12 +394,12 @@ cat("Aantal geteste eiwitten na filtering:", length(te_testen_eiwitten), "\n")
 
 ###Apply multiple testing correction.
 ```{r}
-# 1. Maak één keer een schone basis-dataset met de covariaten (voor snelheid)
+# Maak schone basis-dataset met de covariaten (voor snelheid)
 meta_part3 <- data_part3 %>%
   select(subject.ageGroup, cmv_status, subject.biologicalSex, olink_batch_id) %>%
   mutate(olink_batch_id = as.factor(olink_batch_id))
 
-# 2. Voer voor elk van de 1211 eiwitten het meervoudig lineair regressiemodel uit
+# Voer voor elk van de eiwitten het meervoudig lineair regressiemodel uit
 resultaten_lijst <- lapply(te_testen_eiwitten, function(eiwit) {
   y <- data_part3[[eiwit]]
   fit <- lm(y ~ subject.ageGroup + cmv_status + subject.biologicalSex + olink_batch_id, data = meta_part3)
@@ -412,7 +412,7 @@ resultaten_lijst <- lapply(te_testen_eiwitten, function(eiwit) {
   )
 })
 
-# 3. Pas Benjamini-Hochberg (FDR) multiple testing correctie toe
+#Pas Benjamini-Hochberg (FDR) multiple testing correctie toe
 resultaten_part3 <- as.data.frame(do.call(rbind, resultaten_lijst)) %>%
   mutate(
     protein = te_testen_eiwitten,
@@ -463,8 +463,8 @@ ggplot(resultaten_part3, aes(x = estimate, y = -log10(adj_p_value), color = rich
   geom_vline(xintercept = 0, linetype = "dotted", color = "grey40") +
   geom_text(data = top_labels, aes(label = protein), size = 3, vjust = -0.8, check_overlap = TRUE, show.legend = FALSE) +
   scale_color_manual(values = c(
-    "Hoger in Older Adult (FDR < 0.05)" = "#D55E00",
-    "Lager in Older Adult (FDR < 0.05)" = "#0072B2",
+    "Hoger in Older Adult (FDR < 0.05)" = "darkblue",
+    "Lager in Older Adult (FDR < 0.05)" = "lightblue",
     "Niet significant" = "grey70"
   )) +
   labs(
@@ -489,15 +489,15 @@ info vulcanoplot (=scatterplot waarmee je duizenden statistische toetsen tegelij
 #install.packages("randomForest")
 library(randomForest)
 
-# 1. Controleer verdeling van leeftijdsgroep over de Olink batches (waarschuwing uit Part 1)
+# Controleer verdeling van leeftijdsgroep over de Olink batches (waarschuwing uit Part 1)
 table(data_part3$subject.ageGroup, data_part3$olink_batch_id)
 
-# 2. Selecteer uitkomst en de 1211 gefilterde eiwitten
+#Selecteer uitkomst en de 1211 gefilterde eiwitten
 ml_data <- data_part3 %>%
   select(subject.ageGroup, all_of(te_testen_eiwitten)) %>%
   mutate(subject.ageGroup = factor(subject.ageGroup, levels = c("Young Adult", "Older Adult")))
 
-# 3. Gestratificeerde 70/30 train-test split
+#70/30 train-test split
 set.seed(42)
 idx_young <- which(ml_data$subject.ageGroup == "Young Adult")
 idx_older <- which(ml_data$subject.ageGroup == "Older Adult")
@@ -513,7 +513,7 @@ test_raw  <- ml_data[-train_idx, ]
 cat("Aantal samples in trainingsset:", nrow(train_raw), "\n")
 cat("Aantal samples in testset:", nrow(test_raw), "\n")
 
-# 4. Pre-processing UITSLUITEND op de trainingsset (mediaan-imputatie + Z-score schaling)
+#Pre-processing op de trainingsset 
 train_x <- train_raw[, -1]
 test_x  <- test_raw[, -1]
 
@@ -538,7 +538,7 @@ info:De leeftijdsgroepen zijn deels scheef verdeeld over de Olink batches (batch
 
 ###fit one or more machine learning models
 ```{r}
-# Train het Random Forest classificatiemodel op de trainingsset (64 samples, 1211 eiwitten)
+#Train het Random Forest classificatiemodel op de trainingsset (64 samples, 1211 eiwitten)
 set.seed(42)
 rf_model <- randomForest(
   x = train_prep[, -1],
@@ -575,11 +575,11 @@ knitr::kable(imp_top10, digits = 3, caption = "Top 10 meest voorspellende eiwitt
 
 ###evaluate the model(s)
 ```{r}
-# 1. Maak voorspellingen op de ongeziene testset (28 samples)
+#Maak voorspellingen op de ongeziene testset (28 samples)
 test_preds <- predict(rf_model, newdata = test_prep[, -1], type = "response")
 test_probs <- predict(rf_model, newdata = test_prep[, -1], type = "prob")[, "Older Adult"]
 
-# 2. Confusion Matrix & Accuracy berekenen
+#Confusion Matrix en accuracy berekenen
 conf_mat <- table(Voorspeld = test_preds, Werkelijk = test_prep$subject.ageGroup)
 print(conf_mat)
 
@@ -591,7 +591,7 @@ cat("Testset Accuracy:", round(accuracy * 100, 1), "%\n")
 cat("Testset Sensitivity (Older Adult):", round(sensitivity * 100, 1), "%\n")
 cat("Testset Specificity (Young Adult):", round(specificity * 100, 1), "%\n")
 
-# 3. ROC-curve en AUC berekenen
+#ROC-curve en AUC berekenen
 drempels <- sort(unique(c(0, test_probs, 1)), decreasing = TRUE)
 roc_df <- do.call(rbind, lapply(drempels, function(d) {
   pred_pos <- test_probs >= d
@@ -615,7 +615,7 @@ conf_df <- as.data.frame(conf_mat)
 ggplot(conf_df, aes(x = Werkelijk, y = Voorspeld, fill = Freq)) +
   geom_tile(color = "white", linewidth = 1.5) +
   geom_text(aes(label = Freq), size = 7, fontface = "bold", color = "black") +
-  scale_fill_gradient(low = "#F0F4F8", high = "#0072B2") +
+  scale_fill_gradient(low = "lightgreen", high = "darkgreen") +
   labs(
     title = "Confusion Matrix op de ongeziene testset (n = 28)",
     subtitle = paste0("Accuracy = ", round(accuracy * 100, 1), "% | Sensitivity = ", round(sensitivity * 100, 1), "% | Specificity = ", round(specificity * 100, 1), "%"),
@@ -644,7 +644,7 @@ imp_df <- as.data.frame(importance(rf_model)) %>%
   slice_head(n = 15)
 
 ggplot(imp_df, aes(x = reorder(protein, MeanDecreaseGini), y = MeanDecreaseGini)) +
-  geom_col(fill = "#D55E00", alpha = 0.85) +
+  geom_col(fill = "red", alpha = 0.85) +
   coord_flip() +
   labs(
     title = "Top 15 belangrijkste plasma-eiwitten (Random Forest)",
@@ -653,7 +653,6 @@ ggplot(imp_df, aes(x = reorder(protein, MeanDecreaseGini), y = MeanDecreaseGini)
     y = "Mean Decrease Gini"
   ) +
   theme_minimal()
-
 
 ```
 info: Het Random Forest-model voorspelt leeftijdsgroep op ongeziene data met 96,4% nauwkeurigheid (AUC = 0,992) op basis van echte biologische verouderingsmarkers.
