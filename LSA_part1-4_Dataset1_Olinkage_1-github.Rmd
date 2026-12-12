@@ -1,5 +1,5 @@
 ---
-title: "Part 1-4"
+title: "Group 27: dataset 1 - Olinkage"
 output:
   html_document:
     toc: true
@@ -14,15 +14,19 @@ library(tidyr)
 library(tibble)
 library(randomForest)
 library(pROC)
+library(broom)
+library(recipes)
 ```
+
 # PART 1: Explore, preprocess and quality-control the data
-## read in the data
+
+read in the data
 ```{r}
 sample_metadata <- read_csv("sample_metadata.csv")
 proteins_npx_raw <- read_csv("proteins_npx_raw.csv")
 protein_annotation <- read_csv("protein_annotation.csv")
 ```
-## How many samples and features are there, and what is each variable type (nominal, ordinal, continuous, discrete)?
+### How many samples and features are there, and what is each variable type (nominal, ordinal, continuous, discrete)?
 ```{r}
 cat("sample_metadata (samples x features):", dim(sample_metadata), "\n")
 cat("proteins_npx_raw (samples x features):", dim(proteins_npx_raw), "\n")
@@ -35,12 +39,10 @@ glimpse(protein_annotation)
 glimpse(proteins_npx_raw[, 1:10])
 ```
 'chr' -> nominal, unless there is a logical order in it (then ordinal)
-
 'dbl' -> continuous, unless it is counted or is actually a code/scale
-
 'lgl' -> nominal
 
-## Where are the missing values, why might they be missing, should missingness be handled and how?
+### Where are the missing values, why might they be missing, should missingness be handled and how?
 ```{r}
 #following a visual inspection of the metadata, we can see that some columns contain a considerable number of NA values. 
 #NA table for sample_metadata
@@ -55,17 +57,16 @@ na_telling <- data.frame(
 na_telling <- na_telling[order(-na_telling$aantal_na), ]
 na_telling[na_telling$aantal_na > 0, ]
 
-#a few colums show a high percentage of missing data. Visualisation of the percentage missing values (threshold of 80%) 
+#a few colums show a high percentage of missing data. Visualisation of the percentage missing values  
 na_telling %>%
   filter(aantal_na > 0) %>% # show only the columns with NA's 
   ggplot(aes(x = reorder(kolom, perc_na), y = perc_na)) +
   geom_col(fill = "steelblue") +
-  geom_hline(yintercept = 80, linetype = "dashed", color = "red", linewidth = 0.8) +
   coord_flip() +
   labs(
-    title = "Percentage of Missing Values by Variable",
+    title = "Missing values per metadata variable",
     x = "Variables",
-    y = "Percentage of Missing Values"
+    y = "Percentage of missing values"
   ) +
   theme_minimal() +
   theme(axis.text.y = element_text(size = 6))
@@ -86,61 +87,140 @@ auc_na <- function(na_kolom, voorspeller) {
   roc(y, p, quiet = TRUE)
 }
 
-r <- list(cmv      = auc_na("cmv.igg_serology", "sample.visitName"),
+r <- list(CMV      = auc_na("cmv.igg_serology", "sample.visitName"),
           `CCP/RF` = auc_na("infl.anti_ccp3",   "sample.visitName"),
           eGFR     = auc_na("chem.egfr_aa",     "sample.drawYear"))
 
 sapply(r, auc)                       # AUC per variable
-ggroc(r) + geom_abline(slope = 1, intercept = 1, linetype = "dashed") + theme_minimal()
+ggroc(r) + geom_abline(slope = 1, intercept = 1, linetype = "dashed") + 
+  labs(
+    title = "Prediction of missingness", 
+    subtitle = "CMV and CCP/RF: predicted by visit | eGFR: drawn year", 
+    x = "False positive rate", 
+    y = "True positive rate", 
+    color = "Variable" 
+  ) 
 
-#visualisation of % missing per visit (CMV) and per year (eGFR)
+
+# table of % missing per visit (CMV) and per year (eGFR)
 sample_metadata %>%
   group_by(sample.drawYear) %>%
   summarise(pct_na = mean(is.na(chem.egfr_aa)) * 100)
 ```
 
 The AUCs were high for all three (CMV 0.91, CCP/RF 0.88, eGFR 0.90), meaning missingness is well explained by observed variables. There was also no sign that it depends on the missing value itself: the share of CMV-positive participants was similar in measured and unmeasured samples (48% vs. 45%), and mean creatinine was virtually identical in samples with and without eGFR (0.87 vs. 0.87). We therefore consider all three blocks to be MAR, caused by the study design (planned measurements per visit and per year) and not by the values. For MAR, the standard treatment is imputation. However we will not use this:
-* For CMV: we use the complete cmv_status column instead of the serology values; cmv_status is complete and matches the lab interpretation wherever both exist. That gives us real data for every sample, which is better than imputing.
+* For CMV: we use the complete cmv_status column instead of the serology values and its interpretation; cmv_status is complete and matches the lab interpretation wherever both exist. That gives us real data for every sample, which is better than imputing.
 * For CCP/RF panel: with about 89% missing, only 97 values would have to inform about 770 imputed ones. The imputed values would be driven by the model's assumptions, not by data, and the imputed values would dominate the variable. Because of this large amount of missingness we decided to delete these features. 
-* For eGFR: NOG VRAGEN TIJDENS WERKCOLLEGE!!!
 
-eGFR kan berekend worden uit creatinine (voor bijna elk sample is waarde aanwezig). 
-We kunnen deze berekenen en invullen op plaatsen waar NA's zijn. 
-Behouden we de labowaardes voor de samples die wel gemeten zijn (geen NA) of berekenen we voor deze ook via de formule en vervangen we het? 
-Verschil tussen gemeten en berekende waardes is klein. 
-
+* For eGFR:
 ```{r}
-remove_na <- c(
-  "cmv.igg_serology",                
-  "cmv.igg_serology_interpretation", 
-  "infl.anti_ccp3",                  
-  "infl.anti_ccp31",                 
-  "infl.rf_iga_result",              
-  "infl.rf_iga_interpretation",      
-  "infl.rf_igm_result",              
-  "infl.rf_igm_interpretation"
-)
+# Column names
+col_id       <- "sample_kit_id"
+col_creat    <- "chem.creatinine"
+col_age      <- "sample.subjectAgeAtDraw"
+col_sex      <- "subject.biologicalSex"
+col_race     <- "subject.race"
+female_label <- "Female"
+aa_label     <- "African American"
+
+# Formulas
+egfr_ckdepi2009 <- function(creat, age, female, aa) {
+  kappa <- ifelse(female, 0.7, 0.9)
+  alpha <- ifelse(female, -0.329, -0.411)
+  141 * pmin(creat / kappa, 1)^alpha * pmax(creat / kappa, 1)^-1.209 *
+    0.993^age * ifelse(female, 1.018, 1) * ifelse(aa, 1.159, 1)
+}
+
+egfr_mdrd <- function(creat, age, female, aa)
+  175 * creat^-1.154 * age^-0.203 * ifelse(female, 0.742, 1) * ifelse(aa, 1.212, 1)
+
+#Comparison table: measured vs CKD-EPI vs MDRD
+egfr_comparison <- sample_metadata %>%
+  mutate(
+    is_aa    = .data[[col_race]] %in% aa_label,
+    female   = .data[[col_sex]] == female_label,
+    measured = if_else(is_aa, chem.egfr_aa, chem.egfr_non_aa),   # lab value matching the race
+    ckdepi   = egfr_ckdepi2009(.data[[col_creat]], .data[[col_age]], female, is_aa),
+    mdrd     = egfr_mdrd(.data[[col_creat]], .data[[col_age]], female, is_aa)
+  ) %>%
+  filter(!is.na(measured), !is.na(ckdepi)) %>%
+  transmute(
+    sample      = .data[[col_id]],
+    race        = .data[[col_race]],
+    formula     = if_else(is_aa, "aa", "non_aa"),
+    creatinine  = .data[[col_creat]],
+    measured,
+    ckdepi      = round(ckdepi, 2),
+    mdrd        = round(mdrd, 2),
+    diff_ckdepi = round(ckdepi - measured, 2),
+    diff_mdrd   = round(mdrd - measured, 2)
+  )
+
+egfr_comparison
+
+#Summary per formula
+egfr_comparison %>%
+  summarise(across(c(diff_ckdepi, diff_mdrd),
+                   list(mean_diff = mean,
+                        MAE       = ~mean(abs(.x)),
+                        sd        = sd)),
+            r_ckdepi = cor(ckdepi, measured),
+            r_mdrd   = cor(mdrd, measured))
 ```
 
-Several other columns were found to be redundant, as they duplicate information that is already present in another variable. Therefore they are removed. 
+* For eGFR: eGFR is deterministically derivable from creatinine, age, sex and race, and creatinine is available for almost every sample. Instead of statistical imputation, we therefore calculate the missing eGFR values with the formula. The lab reports two eGFR columns (with and without the race coefficient); for each sample we used the column matching the participant's race (African American vs. all others), and applied the same race category in the formulas. We first determined which formula the lab used by comparing MDRD and CKD-EPI 2009 against the 150 measured values. CKD-EPI 2009 reproduced the lab values almost exactly (mean difference = -0.27, MAE = 0.59, r = 0.996), whereas MDRD deviated systematically (mean difference = -9.83, MAE = 11.19, r = 0.921). Measured lab values were kept where available; calculated values were only used to fill the NAs. The resulting column egfr_final therefore combines measured and calculated values, and a separate flag column (egfr_calculated) records which values were calculated, so a sensitivity analysis on measured samples only is possible. In total 707 samples received a calculated value, 150 kept their measured value, and 10 samples remain NA because creatinine is also missing.
+->Ten samples (1.2%) have no creatinine value. For these samples the entire clinical panel (chemistry, blood counts, lipids and anthropometrics, 46 variables) is missing, so eGFR cannot be calculated and no imputation is possible. These samples are kept in the protein-only analyses, and are excluded (complete-case) from analyses that require clinical covariates.
+
+
+Several other columns were found to be redundant, as they duplicate information that is already present in another variable. Therefore they are also removed.
+
 ```{r}
-remove_redundant <- c(
-  "cohort.cohortGuid",       #identical to subject.ageGroup (BR1 = Young Adult, BR2 = Older Adult)
-  "subject_guid",            #identical copy of subject.subjectGuid
-  "subject.birthYear",       #exactly derivable: sample.drawYear - sample.subjectAgeAtDraw
-  "subject.ageAtFirstDraw",  #constant per subject; equals the minimum of sample.subjectAgeAtDraw
-  "sample.visitDetails"      #coarser version (4 levels) of sample.visitName (12 levels)
+#Columns to remove
+#CMV serology and CCP/RF panel: too many missing values (83-89%)
+remove_na <- c(
+  "cmv.igg_serology",
+  "cmv.igg_serology_interpretation",
+  "infl.anti_ccp3",
+  "infl.anti_ccp31",
+  "infl.rf_iga_result",
+  "infl.rf_iga_interpretation",
+  "infl.rf_igm_result",
+  "infl.rf_igm_interpretation"
 )
 
+#Redundant columns: duplicate information that is present in another variable
+remove_redundant <- c(
+  "cohort.cohortGuid",       # identical to subject.ageGroup (BR1 = Young Adult, BR2 = Older Adult)
+  "subject_guid",            # identical copy of subject.subjectGuid
+  "subject.birthYear",       # exactly derivable: sample.drawYear - sample.subjectAgeAtDraw
+  "subject.ageAtFirstDraw",  # constant per subject; equals the minimum of sample.subjectAgeAtDraw
+  "sample.visitDetails"      # coarser version (4 levels) of sample.visitName (12 levels)
+)
+
+# remove the high-NA columns and the redundant columns
 sample_metadata_clean <- sample_metadata %>%
-  select(-all_of(c(remove_na, remove_redundant)))
+  dplyr::select(-all_of(c(remove_na, remove_redundant)))
+
+# Build sample_metadata_clean
+sample_metadata_clean <- sample_metadata_clean %>%
+  mutate(
+    is_aa      = .data[[col_race]] %in% aa_label,
+    egfr_lab   = if_else(is_aa, chem.egfr_aa, chem.egfr_non_aa),   # lab value matching race
+    egfr_final = coalesce(
+      egfr_lab,                                                    # measured value is kept
+      round(egfr_ckdepi2009(.data[[col_creat]], .data[[col_age]],
+                            .data[[col_sex]] == female_label, is_aa), 2)
+    ),
+    egfr_calculated = if_else(is.na(egfr_final), NA, is.na(egfr_lab))   # TRUE = calculated, NA = no value
+  ) %>%
+  select(-egfr_lab, -is_aa, -chem.egfr_aa, -chem.egfr_non_aa)
 ```
 
 Inspection, pre-processing and cleaning of protein data:
 
 After visual inspection of the protein data, we see that 39 of the 1,481 proteins contain NA values. The protein annotation file shows the same missing values (n_missing) and their percentages (pct_missing). 
 
-For 18 of these proteins, however, duplicate_olink_id is TRUE and same_assay_as names another protein. These 18 proteins form 9 pairs that share the same Olink ID and UniProt code, so each pair is one assay measured under two protein names (e.g. WISP2 and CCN5, CD97 and ADGRE5), most likely because the protein was renamed. 
+For 18 of these proteins, however, in protein_annotation, duplicate_olink_id is TRUE and same_assay_as names another protein. These 18 proteins form 9 pairs that share the same Olink ID and UniProt code, so each pair is one assay measured under two protein names (e.g. WISP2 and CCN5, CD97 and ADGRE5), most likely because the protein was renamed. 
 
 For each pair, one name has about 18% NA (156 samples) and the other about 82% NA (711 samples), and in no sample are both names measured or both missing. The values are therefore not truly missing: they are stored in two complementary columns. This pattern is fully predictable from olink_batch_id (all 156 samples from batch 20201752 only have the old name), which makes it missing at random (MAR) with a technical cause, and not related to the protein levels themselves (MNAR). 
 
@@ -188,14 +268,9 @@ pA_voor <- ggplot(dfA_voor, aes(x = kolom, y = perc_na)) +
   coord_flip(clip = "off") +
   scale_y_continuous(expand = expansion(mult = c(0, 0.14))) +
   labs(
-    title = "Missing values per protein (before clean-up)",
-    subtitle = paste0(
-      nrow(dfA_voor), " of ", ncol(eiwit_data_voor), " proteins have at least 1 NA value (total ",
-      format(totaal_na_voor, big.mark = ","), " NAs, ",
-      round(100 * totaal_na_voor / totaal_cellen_voor, 2), "% of all values)"
-    ),
-    x = NULL,
-    y = "percentage samples with NA-values"
+    title = "Missing values per protein",
+    x = "Protein",
+    y = "Percentage of missing values"
   ) +
   theme_minimal(base_size = 11)
 
@@ -263,21 +338,98 @@ check_paren
 
 The 18 duplicated proteins did not contain true missing data. Each pair (e.g. WISP2/CCN5) is the same assay stored under an old and a new protein name, depending on the batch. In every sample, exactly one of the two names held the measurement, so the columns complemented each other. Merging them made the 9 new protein columns complete (0 NAs) without any imputation.
 
+```{r}
+# Check in which batch the remaining 21 proteins with NAs occur, and whether valid samples remain in that batch
+na_eiwitten <- na_telling_eiwitten$kolom[na_telling_eiwitten$aantal_na > 0]
+
+proteins_npx_nieuw %>%
+  select(sample_kit_id, all_of(na_eiwitten)) %>%
+  left_join(sample_metadata_clean %>% select(sample_kit_id, olink_batch_id), by = "sample_kit_id") %>%
+  pivot_longer(all_of(na_eiwitten), names_to = "protein", values_to = "val") %>%
+  group_by(protein, olink_batch_id) %>%
+  summarise(n_missing = sum(is.na(val)), n_available = sum(!is.na(val)), .groups = "drop") %>%
+  filter(n_missing > 0) %>%
+  print(n = 25)
+
+```
+
 Fifteen proteins have 144 missing values (16.6% of the 867 samples): CGA, CDHR1, CLSTN1, EFNA1 and PSG1 (Neurology); ANGPTL7, EBI3_IL27, FLI1 and MPI (Oncology); BID, BCL2L11 and MGLL (Inflammation); and BMP6, EPHX2 and PGLYRP1 (Cardiometabolic). All 15 are missing in exactly the same samples: every one of the 144 samples from batch Q-04064, and none from the other five batches. So these are not scattered or incidental NAs. These proteins were most likely not measured or not reported in that batch, for example because of a different assay version or panel configuration. The missingness is therefore structural and predictable from olink_batch_id, which makes it MAR (technical), and not related to the protein levels themselves. 
 
-For the six remaining proteins with NAs (APP, CD177, GRN, MMP9, SERPINB1 and MPO), all Neurology proteins, the missing values occur only in batch 20201752 and are tied to specific plates: a protein is either missing for all samples on a plate or for none. These NAs are therefore predictable from olink_plate_id, which makes them MAR with a technical cause, and they do not appear to depend on the protein levels themselves. Whether the assays were not run or failed quality control on those plates cannot be determined from the data. 
+For the six remaining proteins with NAs (APP, CD177, GRN, MMP9, SERPINB1 and MPO), all Neurology proteins, the missing values occur only in batch 20201752 and are tied to specific plates: a protein is either missing for all samples on a plate or for none. These NAs are therefore predictable from olink_plate_id, which makes them MAR with a technical cause, and they do not appear to depend on the protein levels themselves. Whether the assays were not run or failed quality control on those plates cannot be determined from the data. Because the same proteins were measured in the other samples, imputation is possible. Since the missing values are restricted to a single batch, we imputed them with k-nearest neighbours (k = 5) within that batch only. Samples within a batch are processed together and share the same technical background, and imputing within the batch prevents values from other batches from influencing the imputed values. This choice is made on technical grounds, independent of whether a batch effect is later detected.
+
+
+```{r}
+# Define the two groups of remaining proteins with NAs
+eiwitten_15_drop <- c(
+  "CGA", "CDHR1", "CLSTN1", "EFNA1", "PSG1",
+  "ANGPTL7", "EBI3_IL27", "FLI1", "MPI",
+  "BID", "BCL2L11", "MGLL",
+  "BMP6", "EPHX2", "PGLYRP1"
+)
+
+eiwitten_6_knn <- c("APP", "CD177", "GRN", "MMP9", "SERPINB1", "MPO")
+
+# Remove the 15 batch-missing proteins from proteins_npx_nieuw (the dataset with the merged protein pairs)
+proteins_npx_clean <- proteins_npx_nieuw %>%
+  select(-any_of(eiwitten_15_drop))
+
+#Check: only the 6 plate-missing proteins should still have NAs
+colSums(is.na(proteins_npx_clean))[colSums(is.na(proteins_npx_clean)) > 0]
+
+
+# Add batch information temporarily
+proteins_npx_clean <- proteins_npx_clean %>%
+  left_join(
+    sample_metadata_clean %>%
+      select(sample_kit_id, olink_batch_id),
+    by = "sample_kit_id"
+  )
+
+#KNN imputation separately within each batch
+set.seed(123)
+
+proteins_npx_clean <- proteins_npx_clean %>%
+  group_by(olink_batch_id) %>%
+  group_modify(~ {
+
+    knn_recept <- recipe(~ ., data = .x) %>%
+      update_role(sample_kit_id, new_role = "id") %>%
+      step_impute_knn(
+        all_of(eiwitten_6_knn),
+        neighbors = 5
+      )
+
+    knn_recept %>%
+      prep() %>%
+      bake(new_data = NULL)
+
+  }) %>%
+  ungroup() %>%
+  select(-olink_batch_id) # make sure olink batch id is not present for machine learning
+
+#Check remaining NAs in the six proteins
+colSums(is.na(proteins_npx_clean[, eiwitten_6_knn]))
+
+#Final check
+sum(is.na(proteins_npx_clean))
+
+#Confirm batch ID is removed
+"olink_batch_id" %in% colnames(proteins_npx_clean)
+```
+
+
 
 ```{r}
 #one-on-one mapping since both datasets have the same first column (sample_kit_id)
 Join_sample_npx <- sample_metadata_clean %>%
-  left_join(proteins_npx_nieuw, by = "sample_kit_id")
+  left_join(proteins_npx_clean, by = "sample_kit_id")
 ```
 
-## Are there samples or features that behave unlike the rest? Is that a technical error or interesting biology?
+### Are there samples or features that behave unlike the rest? Is that a technical error or interesting biology?
 ```{r}
 #matrix of protein measurements (solely composed of numbers)
-npx_mat <- as.matrix(proteins_npx_nieuw[, -1])      #assumes column 1 is sample_kit_id
-rownames(npx_mat) <- proteins_npx_nieuw$sample_kit_id
+npx_mat <- as.matrix(proteins_npx_clean[, -1])      #assumes column 1 is sample_kit_id
+rownames(npx_mat) <- proteins_npx_clean$sample_kit_id
 
 #calculate the median per sample (rows) and visualise the distribution (median is less affected by outliers than the mean)
 sample_medianen <- apply(npx_mat, 1, median, na.rm = TRUE)
@@ -322,20 +474,22 @@ Samples: Three samples deviate more than 3 SD from the mean of the sample median
 
 Features: The three most variable proteins are PNLIPRP2, IL5 and IL10. The variance of IL5 and IL10 is largely driven by batch (three batches around −6 NPX, three around 0), so it is technical; for IL5 it is also partly noise, since 68% of values lie below the detection limit. PNLIPRP2 is bimodal and stable within individuals (27 participants always low, 68 always high, 1 mixed) and similar across batches, sex and age group, which probably reflects the genetic variance in the population (Németh et al., 2018). 
 
-## Are there pre-processing steps needed on the data (normalization, log-transformation, standardization, filtering, etc)?
+### Are there pre-processing steps needed on the data (normalization, log-transformation, standardization, filtering, etc)?
 ```{r}
 #normalisation and log2-transformation of the olink-data was already performed
 
-#filtering: keep proteins without NAs (removes the 21 proteins with structural NAs) and with variance > 0
-npx_clean <- npx_mat[, colSums(is.na(npx_mat)) == 0 &
-                       apply(npx_mat, 2, var, na.rm = TRUE) > 0]
+# Keep proteins with variance > 0
+npx_clean <- npx_mat[, 
+  apply(npx_mat, 2, var) > 0,
+  drop = FALSE
+]
 
-#no imputation needed: all remaining proteins are complete. Standardisation (z-score: mean = 0, SD = 1) for PCA and clustering
+# All remaining proteins are complete. Standardisation (z-score: mean = 0, SD = 1) for PCA and clustering
 npx_scaled <- scale(npx_clean)
 
 dim(npx_scaled)
 ```
-## Do samples cluster by the biology you care about, or by a technical factor?
+### Do samples cluster by the biology you care about, or by a technical factor?
 ```{r}
 #PCA analysis on the standardised protein matrix (npx_scaled)
 pca <- prcomp(npx_scaled)
@@ -358,7 +512,7 @@ scores <- sapply(setdiff(names(sample_metadata_clean), "sample_kit_id"), functio
 sort(scores, decreasing = TRUE)[1:5]
 ```
 
-The first two principal components are mainly associated with technical factors: batch (R² = 0.75) and plate (0.75), followed by visit and draw year. Plate adds virtually nothing beyond batch, since each plate belongs to exactly one batch (27 plates in 6 batches) and plate scores only slightly higher because it has more levels. The strongest biological variable, age at draw, explains only about 15%. The samples therefore cluster mainly by technical factors, and batch effects need to be corrected before comparing biological groups.
+The first two principal components are mainly associated with technical factors: plate (R² = 0.75) and batch (R² = 0.75) , followed by visit and draw year. Plate adds virtually nothing beyond batch, since each plate belongs to exactly one batch (27 plates in 6 batches) and plate scores only slightly higher because it has more levels. The strongest biological variable, age at draw, explains only about 15%. The samples therefore cluster mainly by technical factors, and batch effects need to be corrected before comparing biological groups.
 
 ```{r}
 #scatter plots to find clustering
@@ -404,14 +558,66 @@ ggplot(pca_df, aes(x = PC1, y = PC2, color = as.factor(subject.ageGroup))) +
 ```
 
 The samples mainly cluster by olink_batch_id (technical factor).
+```{r}
 
-## Is the pre-processed dataset suitable for the types of questions you want to answer in the next parts?
+#Perform PCA on standardized protein data
+pca_result <- prcomp(
+  npx_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+
+#Extract PC1 and PC2 scores
+pca_scores <- as.data.frame(pca_result$x[, 1:2])
+
+# Match batch information to the samples
+batch_info <- sample_metadata_clean %>%
+  select(sample_kit_id, olink_batch_id)
+
+# Check that sample IDs are unique in metadata
+stopifnot(!anyDuplicated(batch_info$sample_kit_id))
+
+# Match batch information to the exact sample order
+idx <- match(
+  proteins_npx_clean$sample_kit_id,
+  batch_info$sample_kit_id
+)
+
+stopifnot(!anyNA(idx))
+
+pca_scores$olink_batch_id <-
+  batch_info$olink_batch_id[idx]
+
+# Calculate variance explained by batch for PC1 and PC2
+model_pc1 <- lm(
+  PC1 ~ factor(olink_batch_id),
+  data = pca_scores
+)
+
+model_pc2 <- lm(
+  PC2 ~ factor(olink_batch_id),
+  data = pca_scores
+)
+
+# Calculate percentages
+batch_pc1 <- summary(model_pc1)$r.squared * 100
+batch_pc2 <- summary(model_pc2)$r.squared * 100
+
+cat("Batch explains", round(batch_pc1, 2),
+    "% of PC1 variance\n")
+
+cat("Batch explains", round(batch_pc2, 2),
+    "% of PC2 variance\n")
+
+```
+
+### Is the pre-processed dataset suitable for the types of questions you want to answer in the next parts?
 
 Yes, the pre-processed dataset is suitable (867 samples from 96 subjects, normalised and log2-transformed), however we have to take into account the following:
 
-1. Batch effect (Part 2 & 3): take olink_batch_id as a covariate in the regression models, this way the technical difference (batch explains about 67-75% of the variance of PC1 and PC2) won't be falsely interpreted as a biological effect (like aging).
-2. Repeated measures ("pseudoreplication"): the dataset contains multiple measurements per subject (subject.subjectGuid). Select 1 time-point per subject or use a mixed model/ duplicateCorrelation() to prevent dependency.
-3. Warning for part 4 (machine learning): when building a prediction model, you need to watch out that the model doesn't learn based on batch-differences (some subject groups could be more prevalent in a specific batch). and that samples of the same subject are not split over the training and test set.
+1. Batch effect (Part 2 & 3): We will take olink_batch_id as a covariate in the regression models. In this way, the technical difference (batch explains about 67-75% of the variance of PC1 and PC2) won't be falsely interpreted as a biological effect (like aging).
+2. Repeated measures ("pseudoreplication"): The dataset contains multiple measurements per subject (subject.subjectGuid). Therefore, we will select 1 time-point per subject.
+3. Warning for part 4 (machine learning): when building a prediction model, you need to watch out that the model doesn't learn based on batch-differences (some subject groups could be more prevalent in a specific batch) and that samples of the same subject are not split over the training and test set.
 
 
 # PART 2: Formulate and test your own research question
@@ -459,13 +665,13 @@ Proteins were therefore ranked on their variance within batch, among reliably me
 MICB_MICA was selected because it has the highest within-batch variance of the remaining proteins, is reliably measured (3.5% below the detection limit).
 
 
-## Which features and samples do you need, and are there enough of them (and of events, for survival)?
+### Which features and samples do you need, and are there enough of them (and of events, for survival)?
 
 - Features: MICB_MICA (outcome), subject.ageGroup, cmv_status, subject.biologicalSex, olink_batch_id (explanatory variables), and subject.subjectGuid, sample_kit_id, sample.visitName (for filtering).
 - Samples: Only independent baseline samples ("Flu Year 1 Day 0", 1 sample per unique donor) without missing values or the 3 technical outliers from Part 1
-- n = 92 independent individuals for 4 predictor variables
+- n = 92 independent individuals (after filtering for "Flu Year 1 Day 0") for 4 predictor variables
 
-## Which variables could confound the association, and are they available?
+### Which variables could confound the association, and are they available?
 
 - Technical effect: olink_batch_id (included in the model)
 - Demographic & viral factors: cmv_status, subject.biologicalSex, subject.ageGroup (included)
@@ -477,7 +683,7 @@ MICB_MICA was selected because it has the highest within-batch variance of the r
 HYPOTHESIS: Is the baseline MICB_MICA plasma-expression level (NPX) (measured on 'Flu Year 1 Day 0') associated with agegroup (subject.ageGroup), CMV-status (cmv_status) and biological sex (subject.biologicalSex), after correction for the technical batch effect (olink_batch_id)?
 
 
-## Which statistical model fits the outcome type, and what are its assumptions?
+### Which statistical model fits the outcome type, and what are its assumptions?
 
 Multiple linear regression model (lm): which assumes independence (we will only use one measurement per patient), linearity, normality of residuals, homoscedasticity, and no multicollinearity.
 
@@ -508,20 +714,105 @@ model_part2 <- lm(formule, data = data_part2)
 summary(model_part2)
 car::Anova(model_part2, type = 2) 
 
+# Extract effect sizes, 95% confidence intervals and p-values
+
+results <- cbind(
+  Estimate = coef(model_part2),
+  confint(model_part2, level = 0.95),
+  p_value = summary(model_part2)$coefficients[, 4]
+)
+
+round(results, 3)
+
 #check the LINE-assumption and multicollinearity
 par(mfrow = c(2, 2))
 plot(model_part2)
 par(mfrow = c(1, 1))
 car::vif(model_part2) 
 
-#visualisation of model
+# Visualisation of MICB_MICA by age group and CMV-status
+
 ggplot(data_part2, aes(x = subject.ageGroup, y = .data[[eiwitX]], fill = cmv_status)) +
   geom_boxplot(alpha = 0.8, outlier.shape = NA) +
   geom_jitter(position = position_jitterdodge(jitter.width = 0.2), alpha = 0.5) +
-  labs(title = paste("Baseline plasma expression of", eiwitX, "by age group and CMV-status"),
-       x = "age group",
-       y = paste(eiwitX, "NPX-value"),
-       fill = "CMV-status") +
+  labs(
+    title = paste("Baseline plasma expression of", eiwitX, "by age group and CMV-status"),
+    x = "age group",
+    y = paste(eiwitX, "NPX-value"),
+    fill = "CMV-status"
+  ) +
+  theme_minimal()
+
+# Visualisation of MICB_MICA by age group and biological sex
+
+ggplot(data_part2, 
+       aes(x = subject.ageGroup, 
+           y = .data[[eiwitX]], 
+           fill = subject.biologicalSex)) +
+  geom_boxplot(alpha = 0.8, outlier.shape = NA) +
+  geom_jitter(
+    position = position_jitterdodge(jitter.width = 0.2),
+    alpha = 0.5
+  ) +
+  labs(
+    title = paste("Baseline plasma expression of", eiwitX,
+                  "by age group and biological sex"),
+    x = "Age group",
+    y = paste(eiwitX, "NPX-value"),
+    fill = "Biological sex"
+  ) +
+  theme_minimal()
+
+#visualisation of model
+ggplot(data_part2, 
+       aes(x = subject.ageGroup, 
+           y = .data[[eiwitX]], 
+           fill = subject.biologicalSex)) +
+  geom_boxplot(alpha = 0.8, outlier.shape = NA) +
+  geom_jitter(
+    position = position_jitterdodge(jitter.width = 0.2),
+    alpha = 0.5
+  ) +
+  labs(
+    title = paste("Baseline plasma expression of", eiwitX),
+    subtitle = "Adjusted sex effect: beta = -0.908 NPX (95% CI: -1.587 to -0.230), p = 0.009",
+    x = "Age group",
+    y = paste(eiwitX, "NPX-value"),
+    fill = "Biological sex"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.subtitle = element_text(size = 9, face = "italic")
+  )
+
+#visualization of a forest plot with the adjusted regression coefficients and 95% confidence intervals for the associations of biological sex, CMV status, and age group with baseline MICB_MICA protein levels.
+forest_data <- tidy(model_part2, conf.int = TRUE) %>%
+  filter(term %in% c(
+    "subject.ageGroupOlder Adult",
+    "cmv_statusPositive",
+    "subject.biologicalSexMale"
+  )) %>%
+  mutate(
+    Predictor = recode(
+      term,
+      "subject.ageGroupOlder Adult" = "Age group: Older Adult",
+      "cmv_statusPositive" = "CMV status: Positive",
+      "subject.biologicalSexMale" = "Sex: Male"
+    )
+  )
+ggplot(forest_data,
+       aes(x = estimate, y = Predictor)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    width = 0.2
+  ) +
+  geom_point(size = 3) +
+  labs(
+    title = "Adjusted associations with baseline MICB_MICA",
+    x = "Regression coefficient (NPX) with 95% CI",
+    y = NULL
+  ) +
   theme_minimal()
 ```
 
@@ -555,12 +846,13 @@ model_clean <- lm(formule, data = data_clean)
 summary(model_clean)
 ```
 
-In the sensitivity analysis excluding the extreme outlier (observation 8) and subsequently the small batch 20212223, the negative association between male biological sex and baseline MICB_MICA expression persists. Age group, CMV status, and batch effects remain non-significant across both models, and all observations fall below the 0.5 Cook's distance threshold despite a slight left skew in the Q-Q plot from lower-tail outliers.
+
+In the sensitivity analysis excluding the extreme outlier and subsequently the small batch 20212223, the negative association between male biological sex and baseline MICB_MICA expression persists. Age group, CMV status, and batch effects remain non-significant across both models, and all observations fall below the 0.5 Cook's distance threshold despite a slight left skew in the Q-Q plot from lower-tail outliers.
 
 
 # PART 3: Multiple testing study
 
-## Define one contrast of interest and the model used per feature
+### Define one contrast of interest and the model used per feature
 ```{r}
 #select baseline samples without the 3 technical outliers from Part 1
 outliers <- names(sample_medianen[abs(sample_medianen - mean(sample_medianen)) > 3 * sd(sample_medianen)])
@@ -574,7 +866,7 @@ data_part3 <- Join_sample_npx %>%
 data_part3$subject.ageGroup <- factor(data_part3$subject.ageGroup, levels = c("Young Adult", "Older Adult"))
 ```
 
-## Remove uninformative features before testing, using a criterion that does not depend on the group labels. Report how many features were tested
+### Remove uninformative features before testing, using a criterion that does not depend on the group labels. Report how many features were tested
 ```{r}
 #filter based on pct_below_lod
 betrouwbare_eiwitten <- protein_annotation %>%
@@ -595,8 +887,9 @@ eiwitten_met_na <- sum(colSums(is.na(data_part3[, te_testen_eiwitten])) > 0)
 cat("Amount of tested proteins after filtering:", length(te_testen_eiwitten), "\n")
 cat("Tested proteins with >= 1 NA in baseline samples:", eiwitten_met_na, "\n")
 ```
+After filtering for reliable measurement (less than 20% below the limit of detection), presence in the dataset and non-zero variance, 1,206 proteins remained for the multiple-testing analysis. None of these proteins contained missing values in the selected baseline samples.
 
-## Apply multiple testing correction.
+### Apply multiple testing correction.
 ```{r}
 #make a clean basis-dataset with the covariates (faster)
 meta_part3 <- data_part3 %>%
@@ -633,36 +926,49 @@ resultaten_part3 <- as.data.frame(do.call(rbind, resultaten_lijst)) %>%
 #overview of the amount of significant proteins
 table(resultaten_part3$richting)
 
-#top 10 table with a scientific annotation for small p-values
+#top 10 table with effect size (fold change) and 95% CI, and scientific annotation for small p-values
 top10_tabel <- resultaten_part3 %>%
   head(10) %>%
   mutate(
+    # eerst berekenen met de onafgeronde waarden
+    fold_change = round(2^estimate, 2),               # NPX is log2-schaal
+    ci_low  = round(estimate - 1.96 * std_error, 2),  # 95% BI (normale benadering), log2-schaal
+    ci_high = round(estimate + 1.96 * std_error, 2),
+    # daarna afronden voor weergave
     estimate = round(estimate, 3),
     std_error = round(std_error, 3),
     p_value = formatC(p_value, format = "e", digits = 2),
     adj_p_value = formatC(adj_p_value, format = "e", digits = 2)
-  )
+  ) %>%
+  select(protein, estimate, fold_change, ci_low, ci_high, std_error, p_value, adj_p_value, richting)
 
-knitr::kable(top10_tabel, caption = "Top 10 proteins most significantly associated with age group (FDR < 0.05)")
+knitr::kable(
+  top10_tabel,
+  col.names = c("Protein", "Estimate (log2 NPX)", "Fold change", "95% CI low", "95% CI high",
+                "Std. error", "Raw p-value", "Adj. p-value (BH)", "Direction"),
+  caption = "Top 10 proteins most significantly associated with age group (ranked by BH-adjusted p-value, FDR < 0.05). Estimate = difference in log2 NPX (Older vs. Young Adult), adjusted for CMV status, sex and Olink batch. Fold change = 2^estimate. 95% CI = estimate ± 1.96 × SE."
+)
 
 #histogram of the raw p-values
 ggplot(resultaten_part3, aes(x = p_value)) +
-  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  geom_histogram(bins = 20, boundary = 0, fill = "steelblue", color = "white") +
+  geom_hline(yintercept = nrow(resultaten_part3) / 20, linetype = "dashed", color = "firebrick") +
   labs(
     title = "Distribution of raw p-values across all tested proteins",
+    subtitle = "Dashed line: expected count per bin if all null hypotheses were true",
     x = "Raw p-value (Older Adult vs. Young Adult)",
     y = "Number of proteins"
   ) +
   theme_minimal()
 ```
 
-Out of 1218  plasma proteins tested, 249 were found to be significantly associated with age group after Benjamini-Hochberg correction, the vast majority (229 proteins) of which were elevated in older adults.
+Of the 1,206 plasma proteins tested, 245 (20.3%) were significantly associated with age group after Benjamini-Hochberg correction (FDR < 0.05): 225 were higher and 20 were lower in older adults.
 
-This table shows the 10 plasma proteins that differ most significantly between older and younger adults, and all 10 are markedly elevated in older adults (even after adjusting for CMV status, sex, and the Olink batch effect).
+The table lists the 10 proteins with the smallest adjusted p-values. All 10 were higher in older adults after adjusting for CMV status, sex and Olink batch (adjusted p-values from 2.29 × 10⁻²¹ to 1.86 × 10⁻⁷). CXCL17 showed the largest difference, at 2.40-fold (log2 difference 1.26; 95% CI 1.09 to 1.43). For the other nine proteins, the differences ranged from 1.42-fold (WFDC2) to 1.83-fold (NEFL), with 95% confidence intervals that did not include zero on the log2 scale.
 
-Peak near 0 means that many proteins are associated with age group after adjustment
+The figure of distribution of raw p-values shows a strong excess of small p-values: roughly 400 proteins fall in the first bin (p < 0.05), compared with about 60 expected per bin if no protein were associated with age group (dashed line). The plateau at higher p-values lies below the dashed line, which indicates that a substantial proportion of proteins is associated with age group. The distribution shows no sign of p-value inflation.
 
-## Add at least one visualisation of the results from part 3.
+### Add at least one visualisation of the results from part 3.
 ```{r}
 #select the top 10 significant proteins to label in the plot
 top_labels <- resultaten_part3 %>%
@@ -675,10 +981,10 @@ ggplot(resultaten_part3, aes(x = estimate, y = -log10(adj_p_value), color = rich
   geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black") +
   geom_vline(xintercept = 0, linetype = "dotted", color = "grey40") +
   geom_text(data = top_labels, aes(label = protein), size = 3, vjust = -0.8, check_overlap = TRUE, show.legend = FALSE) +
-  scale_color_manual(values = c(
-    "Higher in Older Adult (FDR < 0.05)" = "darkblue",
-    "Lower in Older Adult (FDR < 0.05)" = "lightblue",
-    "Not significant" = "grey70"
+ scale_color_manual(values = c(
+  "Higher in Older Adult (FDR < 0.05)" = "navy",
+  "Lower in Older Adult (FDR < 0.05)"  = "steelblue",
+  "Not significant"                    = "grey70"
   )) +
   labs(
     title = "Volcano plot: Age Differences in Baseline Plasma Proteins",
@@ -690,17 +996,18 @@ ggplot(resultaten_part3, aes(x = estimate, y = -log10(adj_p_value), color = rich
   theme_minimal()
 ```
 
+
 Information about volcano plots (= scatter plots that allow you to view thousands of statistical tests at once): This volcano plot shows that older adults have a significantly different protein profile compared to younger adults.
 
 
 # PART 4: machine learning application 
 
-## Prepare and pre-process train and test data
+### Prepare and pre-process train and test data
 ```{r}
 #check distribution of age groups across Olink batches (Part 1 warning)
 table(data_part3$subject.ageGroup, data_part3$olink_batch_id)
 
-#select outcome and the 1,218 filtered proteins
+#select outcome and the 1,206 filtered proteins
 ml_data <- data_part3 %>%
   select(subject.ageGroup, all_of(te_testen_eiwitten)) %>%
   mutate(subject.ageGroup = factor(subject.ageGroup, levels = c("Young Adult", "Older Adult")))
@@ -717,13 +1024,7 @@ test_x  <- ml_data[-train_idx, -1]
 cat("Amount of samples in training set:", nrow(train_x), "\n")
 cat("Amount of samples in test set:", nrow(test_x), "\n")
 
-#leakage-free pre-processing (fit medians, means, and SDs strictly on train_x)
-train_meds <- sapply(train_x, median, na.rm = TRUE)
-for (kol in names(train_x)) {
-  train_x[[kol]][is.na(train_x[[kol]])] <- train_meds[kol]
-  test_x[[kol]][is.na(test_x[[kol]])]   <- train_meds[kol]
-}
-#leakage-Free Z-Score Standardization 
+#leakage-free Z-score standardization (fit means and SDs strictly on train_x)
 train_means <- colMeans(train_x)
 train_sds   <- apply(train_x, 2, sd)
 train_sds[train_sds == 0] <- 1 # safeguard against division by 0
@@ -731,18 +1032,19 @@ train_sds[train_sds == 0] <- 1 # safeguard against division by 0
 train_x <- as.data.frame(scale(train_x, center = train_means, scale = train_sds))
 test_x  <- as.data.frame(scale(test_x,  center = train_means, scale = train_sds))
 
-
 stopifnot(sum(is.na(train_x)) == 0, sum(is.na(test_x)) == 0)
 
 train_prep <- cbind(subject.ageGroup = ml_data$subject.ageGroup[train_idx], train_x)
 test_prep  <- cbind(subject.ageGroup = ml_data$subject.ageGroup[-train_idx], test_x)
+
 ```
 
-The age groups are unevenly distributed across the Olink batches (batch 20201752 contains many more young people, while 20211036 and 20211037 contain more older people).
+The age groups are unevenly distributed across the Olink batches (batch 20201752 contains many more young people, while 20211036 and 20211037 contain more older people). 
+We did not adjust for batch before training the models, because correcting the whole dataset beforehand would cause data leakage. Instead, we evaluate whether prediction errors cluster in specific batches and whether the top predictive proteins remain significant after batch adjustment.
 
-## Fit one or more machine learning models
+### Fit one or more machine learning models
 ```{r}
-#MODEL 1: Random Forest (tuned via OOB error on training set)
+#MODEL 1: Random Forest (OOB error (intern control) on training set)
 mtry_grid <- c(10, 35, 100, 300)
 oob_err <- sapply(mtry_grid, function(m) {
   set.seed(42)
@@ -770,7 +1072,11 @@ test_pca  <- as.data.frame(predict(pca_train, newdata = test_prep[, -1])[, 1:n_p
 pca_glm <- glm(subject.ageGroup ~ ., data = train_pca, family = "binomial")
 ```
 
-## Inspect fitted model parameters
+First, we used a non-linear Random Forest model, which builds decision trees by testing a random subset of proteins (mtry) at each split. Testing mtry = 100 gave the lowest training error rate (3.1%), making it our best setting. 
+Second, we used a linear approach: we compressed the 1,206 proteins into 10 main components (PCA) to avoid overfitting, and used logistic regression on those 10 components.
+
+
+### Inspect fitted model parameters
 ```{r}
 #Random Forest parameters & top 10 proteins
 print(rf_model)
@@ -793,9 +1099,10 @@ pca_coefs <- as.data.frame(summary(pca_glm)$coefficients) %>%
 knitr::kable(pca_coefs, digits = 3, caption = "Top fitted parameters (PCA + Logistic Regression)")
 ```
 
-Misclassified only 1 of 33 Young Adults (3.0%  error) and 2 of 31 Older Adults (6.5% error), showing balanced learning across both groups before ever seeing the test set.
+Misclassified only 2 of 33 Young Adults (6.1% error) and 1 of 31 Older Adults (3.2% error), showing balanced learning across both groups before ever seeing the test set.
 
-## Evaluate the model(s)
+
+### Evaluate the model(s)
 ```{r}
 #generate class predictions and predicted probabilities on the unseen test set (n = 28)
 rf_preds <- predict(rf_model, newdata = test_prep[, -1], type = "response")
@@ -836,11 +1143,10 @@ eval_table <- rbind(
 knitr::kable(eval_table, caption = "Classification performance on the unseen test set (n = 28)")
 ```
 
-The model is not 100% correct in every single batch. However, these errors are isolated (one in batch 20201752 and one in 20211037) rather than clustered in a single  batch. 
+The model is not 100% correct in every single batch. However, these errors are isolated (one in batch 20201752 and one in 20212223) rather than clustered in a single batch.
+Both models achieve 92.9% accuracy (26/28 correct) on the unseen test set, demonstrating strong generalisation despite high dimensionality.
 
-Both models achieve 92.9% accuracy (26/28 correct) on the unseen test set, demonstrating strong generalisation despite high dimensionality
-
-## Provide useful insights and visualisations about the prediction performance of the model(s).
+### Provide useful insights and visualisations about the prediction performance of the model(s).
 ```{r}
 #combined ROC Curve comparing Random Forest vs. PCA + Logistic Regression
 roc_rf  <- roc(test_prep$subject.ageGroup, rf_probs, levels = c("Young Adult", "Older Adult"), direction = "<", quiet = TRUE)
@@ -854,7 +1160,7 @@ roc_plot_df <- rbind(
 )
 
 ggplot(roc_plot_df, aes(x = FPR, y = TPR, color = Model)) +
-  geom_line(linewidth = 1.2) +
+  geom_path(linewidth = 1.2) +
   geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "grey50") +
   scale_color_manual(values = c("steelblue", "darkorange")) +
   labs(
@@ -866,6 +1172,7 @@ ggplot(roc_plot_df, aes(x = FPR, y = TPR, color = Model)) +
   ) +
   theme_minimal() +
   theme(legend.position = "bottom")
+
 
 #visual Confusion Matrix (Random Forest)
 conf_df <- as.data.frame(table(Predicted = rf_preds, Actual = test_prep$subject.ageGroup))
@@ -905,12 +1212,12 @@ ggplot(imp_df, aes(x = reorder(protein, MeanDecreaseGini), y = MeanDecreaseGini,
   theme(legend.position = "bottom")
 ```
 
-The Random Forest model predicts age group on unseen data (n = 28) with 92.9% accuracy based on real biological aging markers, outperforming PCA (10 PCs) + Logistic Regression in overall probability discrimination (AUC = 0.990 in Random forest vs AUC = 0.946 in PCA + logistic regression).
+Comparing a non-linear tree-based approach (Random Forest) with a linear dimensionality-reduction approach (PCA + Logistic Regression) shows that both strategies generalize well to unseen data (n = 28), achieving 92.9% accuracy (26/28 correct). 
+While PCA + Logistic Regression effectively captures global linear variance across the proteome (AUC = 0.946), the Random Forest achieves higher overall probability discrimination (AUC = 0.995) and directly identifies the individual proteins driving the classification.
 
-- Confusion matrix: out of the 28 unseen test samples, 26 were classified correctly (accuracy 92.9%). Performance was symmetric across both age groups with one false positive and one false negative.
+- Confusion matrix: out of the 28 unseen test samples, 26 were classified correctly (accuracy 92.9%). All 14 Older Adults were correctly identified (100% sensitivity), while 2 of the 14 Young Adults were misclassified as Older Adults (85.7% specificity).
 
-- ROC curve: the Random Forest discriminated well between age groups across all decision thresholds (AUC = 0.99), as did the PCA + logistic regression model (AUC = 0.946). The AUC is slightly higher for the Random Forest, but with only 14 samples per group this difference is small.
+- ROC curve: the Random Forest discriminated well between age groups across all decision thresholds (AUC = 0.995), as did the PCA + Logistic Regression model (AUC = 0.946). The AUC is slightly higher for the Random Forest, but with only 14 samples per group this difference is small.
 
-- Top 15 proteins: LTBP2 was by far the most important predictor (Mean Decrease Gini = 5.7), followed by WFDC2 and CXCL17 (= 3), GDF15 and EDA2R; the remaining proteins contributed less. The prediction relies mainly on the first five proteins. All top 15 proteins were also significantly associated with age group after batch adjustment in Part 3 (FDR < 0.05), supporting a biological rather than technical signal.
-
+- Top 15 proteins: LTBP2 was the most important predictor, followed by CXCL17, GDF15 , EDA2R , and WFDC2. The prediction relies mainly on these top five proteins. All top 15 proteins were also significantly associated with age group after batch adjustment in Part 3 (FDR < 0.05), suggesting a biological rather than technical signal.
 
